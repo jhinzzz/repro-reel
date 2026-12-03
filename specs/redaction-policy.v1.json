@@ -1,0 +1,128 @@
+{
+  "schemaVersion": "1.0.0",
+  "description": "ReproReel strict allowlist redaction policy (single source of truth for HTTP headers, JSON/query keys, and value-level secret scrubbing)",
+  "httpHeaders": {
+    "mode": "strict-allowlist",
+    "redactedPlaceholder": "[REDACTED_HEADER]",
+    "allowedHeaders": [
+      "content-type",
+      "accept",
+      "accept-language",
+      "x-request-id",
+      "x-trace-id",
+      "traceparent",
+      "date",
+      "cache-control",
+      "user-agent",
+      "cf-ray",
+      "content-length"
+    ]
+  },
+  "keyNormalization": {
+    "description": "Lowercase and strip '-' and '_' before matching",
+    "exactSensitiveKeys": [
+      "token",
+      "key",
+      "secret",
+      "password",
+      "passwd",
+      "pwd",
+      "authorization",
+      "auth",
+      "cookie",
+      "cookies",
+      "signature",
+      "sig",
+      "privkey",
+      "privatekey",
+      "seed",
+      "mnemonic",
+      "otp",
+      "totp",
+      "pin",
+      "phone",
+      "mobile",
+      "email",
+      "jwt",
+      "bearer",
+      "session",
+      "sessionid",
+      "apikey",
+      "apisecret",
+      "passphrase"
+    ],
+    "compoundSensitiveSubstrings": [
+      "secret",
+      "password",
+      "passwd",
+      "privatekey",
+      "privkey",
+      "apikey",
+      "authorization",
+      "cookie",
+      "mnemonic",
+      "seedphrase",
+      "accesstoken",
+      "refreshtoken",
+      "authtoken",
+      "idtoken",
+      "sessiontoken",
+      "apitoken",
+      "bearertoken",
+      "csrftoken",
+      "jwttoken",
+      "verifycode",
+      "smscode",
+      "emailcode",
+      "authcode",
+      "captcha",
+      "otpcode"
+    ],
+    "publicContractAddressKeys": [
+      "tokenaddress",
+      "contractaddress"
+    ]
+  },
+  "valuePatterns": {
+    "hexPrivateKey64": {
+      "regex": "(?<![a-fA-F0-9])0x[a-fA-F0-9]{64}(?![a-fA-F0-9])",
+      "replacement": "[REDACTED_PRIVKEY]"
+    },
+    "jwt": {
+      "regex": "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b",
+      "replacement": "[REDACTED_JWT]"
+    },
+    "bearer": {
+      "regex": "\\b(Bearer)\\s+[A-Za-z0-9._~+/=-]{8,}",
+      "replacement": "$1 [REDACTED]"
+    },
+    "email": {
+      "regex": "\\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]+\\.[A-Za-z]{2,})\\b",
+      "replacement": "<first2>***@<domain>"
+    },
+    "cnMobilePhone": {
+      "regex": "(?<!\\d)(\\+?86[\\s-]?)?(1[3-9]\\d)(\\d{4})(\\d{4})(?!\\d)",
+      "replacement": "$1$2****$4"
+    },
+    "evmWalletAddress40": {
+      "optionalFlag": "maskWalletAddress",
+      "defaultEnabled": true,
+      "regex": "(?<![a-fA-F0-9])(0x[a-fA-F0-9]{4})[a-fA-F0-9]{32}([a-fA-F0-9]{4})(?![a-fA-F0-9])",
+      "replacement": "$1...$2"
+    }
+  },
+  "protectedDiagnosticFields": [
+    "code",
+    "errCode",
+    "message",
+    "status",
+    "orderId",
+    "symbol",
+    "baseToken",
+    "quoteToken",
+    "tokenSymbol",
+    "tokenAddress",
+    "contractAddress",
+    "tokenDecimals"
+  ]
+}

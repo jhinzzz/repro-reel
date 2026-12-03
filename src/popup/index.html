@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ReproReel</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Header -->
+      <header class="header">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">ReproReel</span>
+          <span class="brand-version">v1.0.0</span>
+        </div>
+        <div id="status-badge" class="status-badge status-idle">检测中...</div>
+      </header>
+
+      <!-- Time Machine rrweb 3-bucket Status Bar & Kill Switch -->
+      <section id="rrweb-bar" class="rrweb-bar">
+        <div class="rrweb-info">
+          <span id="rrweb-status-text" class="rrweb-status-text">🎬 时光机: 检测中...</span>
+        </div>
+        <label class="rrweb-switch" title="遇到超重页面时可随时关闭 30s 时光机录制（Kill Switch）">
+          <span>30s 录制</span>
+          <input id="toggle-rrweb" type="checkbox" checked />
+        </label>
+      </section>
+
+      <!-- v1.0.0: K-line Cropped Keyframe Mode Toggle (Default OFF) -->
+      <section id="canvas-bar" class="canvas-bar">
+        <div class="rrweb-info">
+          <span id="canvas-status-text" class="canvas-status-text off">📈 画布/图表叠层模式: 已关闭（零额外开销）</span>
+        </div>
+        <label class="rrweb-switch canvas-switch" title="按 1.5s/点击低频裁切 画布/图表区 JPEG（~15–30KB/帧），回放时精准叠回原位">
+          <span>📈 画布叠层</span>
+          <input id="toggle-canvas" type="checkbox" />
+        </label>
+      </section>
+
+      <!-- Current site enable banner (shown when not active) -->
+      <section id="enable-banner" class="enable-banner hidden">
+        <div class="enable-text">
+          <div id="enable-title" class="enable-title">当前站点未启用监听</div>
+          <div id="enable-host" class="enable-host">-</div>
+        </div>
+        <button id="btn-enable-host" class="btn-enable" type="button">
+          为当前域名启用并刷新
+        </button>
+      </section>
+
+      <!-- Ticket ID input -->
+      <section class="field-card">
+        <label class="field-label" for="ticket-input">
+          <span>需求号 / 用例编号</span>
+          <span class="field-hint">自动写入水印与归档目录</span>
+        </label>
+        <input
+          id="ticket-input"
+          class="field-input"
+          type="text"
+          placeholder="如 ISSUE-1042（默认 general）"
+          maxlength="48"
+          autocomplete="off"
+        />
+      </section>
+
+      <!-- Three Primary Action Buttons -->
+      <section class="actions">
+        <button id="btn-replay" class="btn-primary btn-replay" type="button">
+          <span class="btn-icon">🎬</span>
+          <span class="btn-body">
+            <span class="btn-label">导出可拖动时光机 HTML</span>
+            <span class="btn-sub">四轨同步离线剧场（DOM+WS+HTTP+Err）· 自动复制 Jira</span>
+          </span>
+        </button>
+
+        <button id="btn-screenshot" class="btn-primary btn-shot" type="button">
+          <span class="btn-icon">📸</span>
+          <span class="btn-body">
+            <span class="btn-label">水印截图留证</span>
+            <span class="btn-sub">底部 +40px 无遮挡水印 · 存至 ReproReel-Evidence</span>
+          </span>
+        </button>
+
+        <button id="btn-bundle" class="btn-primary btn-bug" type="button">
+          <span class="btn-icon">📦</span>
+          <span class="btn-body">
+            <span class="btn-label-row">
+              <span class="btn-label">完整证据包 ZIP + Jira</span>
+              <kbd class="kbd">Alt+Shift+E</kbd>
+            </span>
+            <span class="btn-sub">含 replay.html + 水印图 + 脱敏 JSON/cURL + Jira</span>
+          </span>
+        </button>
+      </section>
+
+      <!-- Toast / Result Feedback -->
+      <div id="feedback" class="feedback hidden" role="status"></div>
+
+      <!-- Collapsible: Recent Captured Preview -->
+      <details id="preview-section" class="accordion">
+        <summary class="accordion-summary">
+          <span>最近捕获预览（已脱敏）</span>
+          <span id="preview-summary-counts" class="summary-meta">0 条</span>
+        </summary>
+        <div class="accordion-body">
+          <div class="tabs-bar">
+            <button class="tab-btn active" data-tab="http" type="button">HTTP</button>
+            <button class="tab-btn" data-tab="ws" type="button">WS 帧</button>
+            <button class="tab-btn" data-tab="console" type="button">Error</button>
+            <button id="btn-clear-buf" class="btn-clear" type="button" title="清空当前页缓冲">
+              清空
+            </button>
+          </div>
+          <div id="preview-list" class="preview-list">
+            <div class="empty-tip">暂无捕获记录</div>
+          </div>
+        </div>
+      </details>
+
+      <!-- Collapsible: Settings & Capture Boundaries -->
+      <details id="settings-section" class="accordion">
+        <summary class="accordion-summary">
+          <span>设置与捕获边界</span>
+          <span class="summary-meta">白名单 · 脱敏</span>
+        </summary>
+        <div class="accordion-body settings-body">
+          <!-- Wallet Masking Toggle -->
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">0x 钱包地址首尾脱敏</div>
+              <div class="toggle-sub">默认开启（0x8a3f...91c2），不影响 tokenAddress 合约地址</div>
+            </div>
+            <input id="toggle-wallet-mask" type="checkbox" checked />
+          </label>
+
+          <!-- Domain Allowlist -->
+          <div class="setting-block">
+            <div class="setting-title">监听域名白名单（非白名单站点零注入）</div>
+            <div class="add-pattern-row">
+              <input
+                id="input-pattern"
+                class="pattern-input"
+                type="text"
+                placeholder="输入域名如 staging.example.com 或 *.example.com"
+              />
+              <button id="btn-add-pattern" class="btn-small" type="button">添加</button>
+            </div>
+            <div id="pattern-error" class="pattern-error hidden"></div>
+            <ul id="pattern-list" class="pattern-list"></ul>
+          </div>
+
+          <!-- v1.0.0 Pure Data Export -->
+          <div class="setting-block">
+            <div class="setting-title">长回归 / 分离播放器纯数据导出</div>
+            <button id="btn-export-data" class="btn-data-export" type="button">
+              📦 导出纯数据 .repro.gz（配合 repro-reel-viewer.html）
+            </button>
+          </div>
+
+          <!-- Capture Boundary Notice -->
+          <div class="boundary-box">
+            <strong>捕获边界说明：</strong>
+            仅捕获白名单主文档在启用并刷新后产生的 fetch / XHR / WebSocket / Console；
+            <strong>不含跨域 认证/支付 iframe</strong>，也不含启用前已建立的 WS 长连接（刷新页面即可建链捕获）。
+          </div>
+        </div>
+      </details>
+
+      <!-- Footer: Local Anonymous Stats -->
+      <footer class="footer">
+        <span id="stats-text">本周: 截图 0 · 打包 0 ｜ 累计: 截图 0 · 打包 0</span>
+        <span class="footer-tag" title="纯本地计数，零外发上报">本地统计</span>
+      </footer>
+    </div>
+
+    <script type="module" src="./popup.ts"></script>
+  </body>
+</html>

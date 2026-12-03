@@ -1,0 +1,31 @@
+{
+  "name": "repro-reel",
+  "version": "1.0.0",
+  "private": false,
+  "description": "Offline 4-track web bug & replay recorder (DOM + Network + WebSocket + Console + Canvas) for humans & AI browser agents",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jhinzzz/repro-reel.git"
+  },
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "node scripts/build.mjs",
+    "clean": "rm -rf dist release"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.280",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "@rrweb/record": "^2.3.1",
+    "@rrweb/replay": "^2.3.1",
+    "@rrweb/types": "^2.3.1"
+  }
+}
