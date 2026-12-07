@@ -184,6 +184,16 @@ export async function captureCanvasFrame(
     : await detectChartRect(page, opts.selector);
   if (!detected) return null;
 
+  // Lock browser-aligned capture-start timestamp BEFORE screenshot & base64 encoding
+  const browserClock = await page
+    .evaluate(() => ({
+      wallTs: Date.now(),
+      perfTs: typeof performance !== "undefined" ? performance.now() : 0
+    }))
+    .catch(() => ({ wallTs: Date.now(), perfTs: undefined }));
+  const captureStartedAt = browserClock.wallTs;
+  const capturePerfTs = browserClock.perfTs;
+
   const { rect, isFallback } = detected;
   const jpegBuf = await page.screenshot({
     type: "jpeg",
@@ -197,7 +207,6 @@ export async function captureCanvasFrame(
   });
   const bytes = new Uint8Array(jpegBuf);
   const dataUrl = `data:image/jpeg;base64,${uint8ToBase64(bytes)}`;
-  const ts = Date.now();
   const reason = isFallback ? `${opts.reason || "manual"}:fallback` : (opts.reason || "manual");
 
   const pushed = await page.evaluate(
@@ -212,7 +221,9 @@ export async function captureCanvasFrame(
       return api ? api.pushCanvasFrame(payload) : null;
     },
     {
-      ts,
+      ts: captureStartedAt,
+      captureStartedAt,
+      ...(capturePerfTs !== undefined ? { perfTs: capturePerfTs } : {}),
       rect,
       dataUrl,
       bytes: bytes.byteLength,
@@ -222,8 +233,10 @@ export async function captureCanvasFrame(
 
   return (
     pushed ?? {
-      id: `kf-${ts.toString(36)}`,
-      ts,
+      id: `kf-${captureStartedAt.toString(36)}`,
+      ts: captureStartedAt,
+      captureStartedAt,
+      ...(capturePerfTs !== undefined ? { perfTs: capturePerfTs } : {}),
       rect,
       dataUrl,
       bytes: bytes.byteLength,
@@ -257,9 +270,17 @@ export async function startCanvasAutoCapture(
 
   let stopped = false;
   let busy = false;
+  let pendingReason: string | null = null;
 
   const captureNow = async (reason = "interval"): Promise<CanvasFrameRecord | null> => {
-    if (stopped || busy) return null;
+    if (stopped) return null;
+    if (busy) {
+      // Queue trailing capture instead of silently dropping step/interaction triggers
+      if (reason !== "interval" || !pendingReason) {
+        pendingReason = reason;
+      }
+      return null;
+    }
     busy = true;
     try {
       return await captureCanvasFrame(page, {
@@ -271,6 +292,11 @@ export async function startCanvasAutoCapture(
       return null;
     } finally {
       busy = false;
+      if (pendingReason && !stopped) {
+        const nextReason = pendingReason;
+        pendingReason = null;
+        void captureNow(nextReason);
+      }
     }
   };
 
@@ -282,6 +308,7 @@ export async function startCanvasAutoCapture(
   return {
     stop() {
       stopped = true;
+      pendingReason = null;
       clearInterval(timer);
       void page
         .evaluate(() => {

@@ -11,6 +11,7 @@ import {
   type RrwebEventLike,
   type RrwebStatus
 } from "../shared/types";
+import { validateAndNormalizeRrwebEvents } from "../shared/timeline";
 
 import {
   CHART_IFRAME_SELECTORS,
@@ -112,18 +113,18 @@ export class RrwebBucketRing {
 
   /**
    * Exports all events starting from the earliest bucket that contains a FullSnapshot.
-   * Works seamlessly even if only 1 bucket (<10s) has been recorded.
+   * Normalizes timestamps monotonically while preserving exact DOM mutation order.
    */
   exportEvents(): RrwebEventLike[] {
     const startIdx = this.buckets.findIndex((b) => b.hasFullSnapshot);
     if (startIdx === -1) {
       return [];
     }
-    const out: RrwebEventLike[] = [];
+    const raw: RrwebEventLike[] = [];
     for (let i = startIdx; i < this.buckets.length; i++) {
-      out.push(...this.buckets[i].events);
+      raw.push(...this.buckets[i].events);
     }
-    return out;
+    return validateAndNormalizeRrwebEvents(raw).events;
   }
 
   getStatus(recording: boolean): RrwebStatus {
@@ -133,23 +134,23 @@ export class RrwebBucketRing {
 
     let eventCount = 0;
     let estimatedBytes = 0;
-    let firstTs: number | undefined;
-    let lastTs: number | undefined;
+    let minTs: number | undefined;
+    let maxTs: number | undefined;
 
     for (const b of usable) {
       eventCount += b.events.length;
       estimatedBytes += b.estimatedBytes;
-      if (b.events.length > 0) {
-        if (firstTs === undefined) {
-          firstTs = b.events[0].timestamp;
+      for (const ev of b.events) {
+        if (typeof ev.timestamp === "number" && Number.isFinite(ev.timestamp)) {
+          if (minTs === undefined || ev.timestamp < minTs) minTs = ev.timestamp;
+          if (maxTs === undefined || ev.timestamp > maxTs) maxTs = ev.timestamp;
         }
-        lastTs = b.events[b.events.length - 1].timestamp;
       }
     }
 
     const durationMs =
-      firstTs !== undefined && lastTs !== undefined && lastTs >= firstTs
-        ? lastTs - firstTs
+      minTs !== undefined && maxTs !== undefined && maxTs >= minTs
+        ? maxTs - minTs
         : 0;
 
     return {
@@ -237,7 +238,7 @@ export function createRrwebRecorder(
           mouseInteraction: true,
           scroll: 150,
           media: 800,
-          input: "last"
+          input: "all"
         },
         slimDOMOptions: {
           script: true,
@@ -281,7 +282,22 @@ export function createRrwebRecorder(
       try {
         record.takeFullSnapshot(true);
       } catch {
-        // ignore if DOM not ready yet
+        // Retry once DOM is ready if clear() was called during early bootstrap
+        if (typeof document !== "undefined" && document.readyState === "loading") {
+          document.addEventListener(
+            "DOMContentLoaded",
+            () => {
+              if (recording && !ring.getStatus(recording).hasFullSnapshot) {
+                try {
+                  record.takeFullSnapshot(true);
+                } catch {
+                  // ignore
+                }
+              }
+            },
+            { once: true }
+          );
+        }
       }
     }
   }

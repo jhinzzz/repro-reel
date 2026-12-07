@@ -11,6 +11,10 @@ import {
   DEFAULT_REDACT_OPTIONS,
   redactEvidenceSnapshot
 } from "../redact/whitelist";
+import {
+  validateAndNormalizeCanvasFrames,
+  validateAndNormalizeRrwebEvents
+} from "../shared/timeline";
 import type {
   EvidenceSnapshot,
   CanvasFrameRecord,
@@ -214,7 +218,9 @@ export async function buildCapsulePayload(
   }
 
   // Redact + offline-sanitize rrweb events (guarantees 0 credential leaks & 0 external requests)
-  const safeEvents = redactRrwebEvents(rawRrwebEvents, redactOpts, true);
+  const safeEventsRaw = redactRrwebEvents(rawRrwebEvents, redactOpts, true);
+  const rrwebNorm = validateAndNormalizeRrwebEvents(safeEventsRaw);
+  const safeEvents = rrwebNorm.events;
   if (safeEvents.length === 1) {
     // rrweb Replayer requires >= 2 events to initialize cleanly
     safeEvents.push({
@@ -226,12 +232,22 @@ export async function buildCapsulePayload(
 
   const { events: dedupedEvents, cssTable } = deduplicateRrwebCss(safeEvents);
 
-  const sortedCanvasFrames = mergedCanvasFrames
-    .filter((f) => f && typeof f.dataUrl === "string" && f.dataUrl.startsWith("data:image/"))
-    .slice()
-    .sort((a, b) => a.ts - b.ts);
+  // Derive timeline window bounds for out-of-bounds keyframe clamping
+  const timelineMinTs =
+    safeEvents.length >= 2 ? safeEvents[0].timestamp : undefined;
+  const timelineMaxTs =
+    safeEvents.length >= 2 ? safeEvents[safeEvents.length - 1].timestamp : undefined;
+  const canvasNorm = validateAndNormalizeCanvasFrames(mergedCanvasFrames, {
+    clockOriginMs: redactedSnapshot.timeline?.clockOriginMs,
+    minTs: timelineMinTs !== undefined ? timelineMinTs - 5_000 : undefined,
+    maxTs: timelineMaxTs !== undefined ? timelineMaxTs + 5_000 : undefined
+  });
+  const sortedCanvasFrames = canvasNorm.frames;
 
   const safeSteps = redactedSnapshot.steps ?? [];
+  const safeActions = redactedSnapshot.actions ?? [];
+  const hasDiagnostics =
+    canvasNorm.report.totalInput > 0 || rrwebNorm.report.anomalies.length > 0;
 
   const capsulePayload = {
     format: "repro-v1.0",
@@ -244,6 +260,15 @@ export async function buildCapsulePayload(
     ...(cssTable.length > 0 ? { cssTable } : {}),
     canvasFrames: sortedCanvasFrames,
     steps: safeSteps,
+    ...(safeActions.length > 0 ? { actions: safeActions } : {}),
+    ...(hasDiagnostics
+      ? {
+          timelineDiagnostics: {
+            canvas: canvasNorm.report,
+            rrweb: rrwebNorm.report
+          }
+        }
+      : {}),
     reportMarkdown,
     keyframeDataUrl: options.keyframeDataUrl || ""
   };

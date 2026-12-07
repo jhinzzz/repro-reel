@@ -431,6 +431,33 @@ export function redactConsoleRecord(
 }
 
 /**
+ * Redacts a captured key user ActionRecord.
+ */
+export function redactActionRecord(
+  record: NonNullable<EvidenceSnapshot["actions"]>[number],
+  options: RedactOptions = DEFAULT_REDACT_OPTIONS
+): NonNullable<EvidenceSnapshot["actions"]>[number] {
+  return {
+    ...record,
+    ...(record.target
+      ? {
+          target: {
+            ...record.target,
+            ...(record.target.id ? { id: redactString(record.target.id, options) } : {}),
+            ...(record.target.testId ? { testId: redactString(record.target.testId, options) } : {}),
+            ...(record.target.name ? { name: redactString(record.target.name, options) } : {}),
+            ...(record.target.label ? { label: redactString(record.target.label, options) } : {}),
+            ...(record.target.selector ? { selector: redactString(record.target.selector, options) } : {})
+          }
+        }
+      : {}),
+    ...(record.value !== undefined ? { value: redactString(record.value, options) } : {}),
+    ...(record.url !== undefined ? { url: redactUrl(record.url, options) } : {}),
+    ...(record.detail !== undefined ? { detail: redactString(record.detail, options) } : {})
+  };
+}
+
+/**
  * Redacts an entire EvidenceSnapshot before export or clipboard copy.
  */
 export function redactEvidenceSnapshot(
@@ -455,6 +482,11 @@ export function redactEvidenceSnapshot(
             title: redactString(s.title, options),
             detail: s.detail ? redactString(s.detail, options) : undefined
           }))
+        }
+      : {}),
+    ...(Array.isArray(snapshot.actions)
+      ? {
+          actions: snapshot.actions.map((a) => redactActionRecord(a, options))
         }
       : {})
   };

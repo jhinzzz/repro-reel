@@ -126,6 +126,7 @@ function normalizeEvidenceInput(
     ws: Array.isArray(raw.ws) ? raw.ws : [],
     console: Array.isArray(raw.console) ? raw.console : [],
     ...(Array.isArray(raw.steps) && raw.steps.length > 0 ? { steps: raw.steps } : {}),
+    ...(Array.isArray(raw.actions) && raw.actions.length > 0 ? { actions: raw.actions } : {}),
     ...(Array.isArray(raw.canvasFrames) && raw.canvasFrames.length > 0
       ? { canvasFrames: raw.canvasFrames }
       : {}),

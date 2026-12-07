@@ -723,7 +723,14 @@ const PLAYER_RUNTIME_JS = `
       });
     }
 
-    items.sort((a, b) => a.wallTs - b.wallTs);
+    items.forEach((item, idx) => { item._idx = idx; });
+    items.sort((a, b) => {
+      if (a.wallTs !== b.wallTs) return a.wallTs - b.wallTs;
+      const aSeq = a.raw && typeof a.raw.seq === "number" ? a.raw.seq : Number.MAX_SAFE_INTEGER;
+      const bSeq = b.raw && typeof b.raw.seq === "number" ? b.raw.seq : Number.MAX_SAFE_INTEGER;
+      if (aSeq !== bSeq) return aSeq - bSeq;
+      return a._idx - b._idx;
+    });
     return items;
   }
 
@@ -1205,12 +1212,34 @@ const PLAYER_RUNTIME_JS = `
 
     const snapshot = capsule.snapshot || {};
     events = Array.isArray(capsule.rrwebEvents) ? capsule.rrwebEvents : [];
-    canvasFrames = Array.isArray(capsule.canvasFrames)
+    const rawCanvasFrames = Array.isArray(capsule.canvasFrames)
       ? capsule.canvasFrames
       : (Array.isArray(snapshot.canvasFrames) ? snapshot.canvasFrames : []);
+    canvasFrames = rawCanvasFrames
+      .filter((f) => f && typeof f.dataUrl === "string" && f.dataUrl.startsWith("data:image/") && typeof f.ts === "number" && Number.isFinite(f.ts) && f.ts > 0)
+      .map((f, idx) => ({ f, idx }))
+      .sort((a, b) => {
+        if (a.f.ts !== b.f.ts) return a.f.ts - b.f.ts;
+        const aPerf = typeof a.f.perfTs === "number" && Number.isFinite(a.f.perfTs) ? a.f.perfTs : Number.MAX_SAFE_INTEGER;
+        const bPerf = typeof b.f.perfTs === "number" && Number.isFinite(b.f.perfTs) ? b.f.perfTs : Number.MAX_SAFE_INTEGER;
+        if (aPerf !== bPerf) return aPerf - bPerf;
+        const aSeq = typeof a.f.seq === "number" && Number.isFinite(a.f.seq) ? a.f.seq : Number.MAX_SAFE_INTEGER;
+        const bSeq = typeof b.f.seq === "number" && Number.isFinite(b.f.seq) ? b.f.seq : Number.MAX_SAFE_INTEGER;
+        if (aSeq !== bSeq) return aSeq - bSeq;
+        return a.idx - b.idx;
+      })
+      .map((item) => item.f);
+    for (let i = 1; i < canvasFrames.length; i++) {
+      if (canvasFrames[i].ts < canvasFrames[i - 1].ts) {
+        canvasFrames[i] = Object.assign({}, canvasFrames[i], { ts: canvasFrames[i - 1].ts });
+      }
+    }
     steps = Array.isArray(capsule.steps)
       ? capsule.steps
       : (Array.isArray(snapshot.steps) ? snapshot.steps : []);
+    const capsuleActions = Array.isArray(capsule.actions)
+      ? capsule.actions
+      : (Array.isArray(snapshot.actions) ? snapshot.actions : []);
     reportMarkdown = capsule.reportMarkdown || "";
     keyframeDataUrl = capsule.keyframeDataUrl || "";
 
@@ -1273,13 +1302,18 @@ const PLAYER_RUNTIME_JS = `
       host.innerHTML = '<div class="empty-stage">本次捕获未包含足够的 DOM 录制帧（可能页面刚打开或已关闭时光机录制）。<br/>可点击上方「真实关键帧截图」查看画面，右侧事件流仍完整可用。</div>';
       const allTs = [
         ...(steps || []).map((s) => s.wallTs),
+        ...(capsuleActions || []).map((a) => a.wallTs),
+        ...(canvasFrames || []).map((f) => f.ts),
         ...(snapshot.http || []).map((r) => r.startedAt),
         ...(snapshot.ws || []).map((f) => f.wallTs),
         ...(snapshot.console || []).map((c) => c.wallTs)
-      ].filter(Boolean);
+      ].filter((t) => typeof t === "number" && Number.isFinite(t) && t > 0);
       if (allTs.length >= 2) {
         startTs = Math.min(...allTs);
         totalTime = Math.max(1000, Math.max(...allTs) - startTs);
+      } else if (allTs.length === 1) {
+        startTs = allTs[0];
+        totalTime = 1000;
       }
     }
 

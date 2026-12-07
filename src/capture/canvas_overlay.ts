@@ -233,6 +233,23 @@ export function detectChartContainerRect(
   };
 }
 
+import {
+  validateAndNormalizeCanvasFrames,
+  type CanvasTimelineValidationOptions,
+  type NormalizedCanvasTimelineResult
+} from "../shared/timeline";
+
+function compareCanvasFrames(a: CanvasFrameRecord, b: CanvasFrameRecord): number {
+  const tsDiff = a.ts - b.ts;
+  if (tsDiff !== 0) return tsDiff;
+  const aPerf = typeof a.perfTs === "number" && Number.isFinite(a.perfTs) ? a.perfTs : Number.MAX_SAFE_INTEGER;
+  const bPerf = typeof b.perfTs === "number" && Number.isFinite(b.perfTs) ? b.perfTs : Number.MAX_SAFE_INTEGER;
+  if (aPerf !== bPerf) return aPerf - bPerf;
+  const aSeq = typeof a.seq === "number" && Number.isFinite(a.seq) ? a.seq : Number.MAX_SAFE_INTEGER;
+  const bSeq = typeof b.seq === "number" && Number.isFinite(b.seq) ? b.seq : Number.MAX_SAFE_INTEGER;
+  return aSeq - bSeq;
+}
+
 /**
  * Bounded ring buffer for low-frequency cropped Canvas / Chart overlay frames.
  * Synchronized with the ~30s rrweb 3-bucket window, capped by both
@@ -254,12 +271,47 @@ export class CanvasFrameRing {
     this.windowMs = opts?.windowMs ?? BUFFER_LIMITS.CANVAS_WINDOW_MS;
   }
 
-  push(frame: CanvasFrameRecord): void {
-    // Keep frames sorted by timestamp (monotonic append fast-path)
-    if (this.frames.length === 0 || frame.ts >= this.frames[this.frames.length - 1].ts) {
+  push(rawFrame: CanvasFrameRecord): void {
+    if (!rawFrame || typeof rawFrame !== "object") return;
+
+    // Normalize capture-start timestamp & guard against NaN/non-positive ts
+    let ts = rawFrame.ts;
+    let timelineCorrection = rawFrame.timelineCorrection;
+    if (
+      typeof rawFrame.captureStartedAt === "number" &&
+      Number.isFinite(rawFrame.captureStartedAt) &&
+      rawFrame.captureStartedAt > 0
+    ) {
+      if (typeof ts === "number" && Number.isFinite(ts) && ts > rawFrame.captureStartedAt) {
+        timelineCorrection = timelineCorrection ?? {
+          originalTs: ts,
+          reason: "capture_start_alignment"
+        };
+      }
+      ts = rawFrame.captureStartedAt;
+    } else if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) {
+      const fallbackTs =
+        this.frames.length > 0 ? this.frames[this.frames.length - 1].ts + 1 : Date.now();
+      timelineCorrection = timelineCorrection ?? {
+        originalTs: ts,
+        reason: "invalid_timestamp"
+      };
+      ts = fallbackTs;
+    }
+
+    const frame: CanvasFrameRecord =
+      ts !== rawFrame.ts || timelineCorrection !== rawFrame.timelineCorrection
+        ? { ...rawFrame, ts, ...(timelineCorrection ? { timelineCorrection } : {}) }
+        : rawFrame;
+
+    // Keep frames sorted by (ts, perfTs, seq) with monotonic append fast-path
+    if (
+      this.frames.length === 0 ||
+      compareCanvasFrames(frame, this.frames[this.frames.length - 1]) >= 0
+    ) {
       this.frames.push(frame);
     } else {
-      const idx = this.frames.findIndex((f) => f.ts > frame.ts);
+      const idx = this.frames.findIndex((f) => compareCanvasFrames(f, frame) > 0);
       if (idx === -1) this.frames.push(frame);
       else this.frames.splice(idx, 0, frame);
     }
@@ -306,6 +358,10 @@ export class CanvasFrameRing {
     return this.frames.slice();
   }
 
+  toNormalized(opts?: CanvasTimelineValidationOptions): NormalizedCanvasTimelineResult {
+    return validateAndNormalizeCanvasFrames(this.frames, opts);
+  }
+
   getStatus(
     enabled: boolean,
     intervalMs: number,
@@ -325,28 +381,48 @@ export class CanvasFrameRing {
  * Binary-searches sorted `canvasFrames` for the latest frame with `frame.ts <= targetTs`.
  * If `targetTs` is slightly before the first captured frame (within `leadToleranceMs`),
  * returns the first frame so playback start doesn't flash empty.
+ * Defensively handles unsorted input so binary search never returns wrong frames.
  */
 export function findActiveCanvasFrame(
   frames: readonly CanvasFrameRecord[],
   targetTs: number,
   leadToleranceMs = 1500
 ): { frame: CanvasFrameRecord; index: number } | null {
-  if (!frames || frames.length === 0) return null;
+  if (!frames || frames.length === 0 || !Number.isFinite(targetTs)) return null;
 
-  if (targetTs < frames[0].ts) {
-    if (frames[0].ts - targetTs <= leadToleranceMs) {
-      return { frame: frames[0], index: 0 };
+  // Fast check whether frames are already monotonically sorted
+  let isSorted = true;
+  for (let i = 1; i < frames.length; i++) {
+    if (frames[i].ts < frames[i - 1].ts) {
+      isSorted = false;
+      break;
+    }
+  }
+
+  const ordered = isSorted
+    ? frames
+    : frames
+        .map((frame, index) => ({ frame, index }))
+        .filter((e) => e.frame && Number.isFinite(e.frame.ts))
+        .sort((a, b) => compareCanvasFrames(a.frame, b.frame))
+        .map((e) => e.frame);
+
+  if (ordered.length === 0) return null;
+
+  if (targetTs < ordered[0].ts) {
+    if (ordered[0].ts - targetTs <= leadToleranceMs) {
+      return { frame: ordered[0], index: 0 };
     }
     return null;
   }
 
   let lo = 0;
-  let hi = frames.length - 1;
+  let hi = ordered.length - 1;
   let ans = 0;
 
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    if (frames[mid].ts <= targetTs) {
+    if (ordered[mid].ts <= targetTs) {
       ans = mid;
       lo = mid + 1;
     } else {
@@ -354,5 +430,5 @@ export function findActiveCanvasFrame(
     }
   }
 
-  return { frame: frames[ans], index: ans };
+  return { frame: ordered[ans], index: ans };
 }

@@ -9,10 +9,16 @@ import {
   detectChartContainerRect
 } from "./canvas_overlay";
 
+import type { MonotonicClock } from "../shared/timeline";
+
 export interface CanvasCaptureOptions {
   reason?: string;
   maxWidth?: number;
   quality?: number;
+  clock?: MonotonicClock;
+  captureStartedAt?: number;
+  perfTs?: number;
+  seq?: number;
 }
 
 export interface CanvasCaptureResult {
@@ -92,6 +98,21 @@ export function captureCanvasOverlayFrame(
   win: Window | undefined = typeof window !== "undefined" ? window : undefined,
   opts: CanvasCaptureOptions = {}
 ): CanvasCaptureResult {
+  // Lock capture-start timestamp BEFORE DOM scan, canvas drawImage, and JPEG encode
+  const clockSample = opts.clock ? opts.clock.now() : null;
+  const captureStartedAt =
+    typeof opts.captureStartedAt === "number" && Number.isFinite(opts.captureStartedAt) && opts.captureStartedAt > 0
+      ? opts.captureStartedAt
+      : clockSample?.wallTs ?? Date.now();
+  const capturePerfTs =
+    typeof opts.perfTs === "number" && Number.isFinite(opts.perfTs)
+      ? opts.perfTs
+      : clockSample?.perfTs ?? (typeof performance !== "undefined" ? performance.now() : undefined);
+  const captureSeq =
+    typeof opts.seq === "number" && Number.isFinite(opts.seq)
+      ? opts.seq
+      : clockSample?.seq;
+
   if (!doc || !win) {
     return {
       frame: null,
@@ -339,13 +360,14 @@ export function captureCanvasOverlayFrame(
   const commaIdx = dataUrl.indexOf(",");
   const b64Len = commaIdx >= 0 ? dataUrl.length - commaIdx - 1 : dataUrl.length;
   const bytes = Math.max(1, Math.round(b64Len * 0.75));
-  const now = Date.now();
   canvasFrameSeq += 1;
 
   const frame: CanvasFrameRecord = {
-    id: `cf-${now.toString(36)}-${canvasFrameSeq}`,
-    ts: now,
-    perfTs: typeof performance !== "undefined" ? performance.now() : undefined,
+    id: `cf-${captureStartedAt.toString(36)}-${canvasFrameSeq}`,
+    ts: captureStartedAt,
+    captureStartedAt,
+    perfTs: capturePerfTs,
+    ...(captureSeq !== undefined ? { seq: captureSeq } : {}),
     rect,
     dataUrl,
     bytes,
