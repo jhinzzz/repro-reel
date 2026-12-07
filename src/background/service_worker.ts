@@ -125,11 +125,17 @@ async function pullEvidenceFromBridge(
         includeRrweb
       } satisfies RuntimeMessage)) as EvidenceSnapshot | undefined;
       if (snap && snap.page) {
+        const snapTs =
+          typeof snap.capturedAtMs === "number" &&
+          Number.isFinite(snap.capturedAtMs) &&
+          snap.capturedAtMs > 0
+            ? snap.capturedAtMs
+            : now;
         return {
           ...snap,
           ticketId: ticketId || "general",
-          capturedAt: new Date(now).toISOString(),
-          capturedAtMs: now
+          capturedAt: snap.capturedAt || new Date(snapTs).toISOString(),
+          capturedAtMs: snapTs
         };
       }
     } catch {

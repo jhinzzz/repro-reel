@@ -61,4 +61,27 @@ describe("CanvasFrameRing & findActiveCanvasFrame", () => {
     expect(findActiveCanvasFrame(frames, 25_000)?.frame.id).toBe("f4");
     expect(findActiveCanvasFrame(frames, 25_000)?.index).toBe(3);
   });
+
+  it("normalizes out-of-order frames with captureStartedAt drift and handles unsorted input in findActiveCanvasFrame", () => {
+    const ring = new CanvasFrameRing({ maxFrames: 10, maxTotalBytes: 200_000, windowMs: 60_000 });
+    const base = 1_700_000_000_000;
+
+    // Push frame 2 first, then frame 1 whose ts drifted past captureStartedAt
+    ring.push({ ...makeFrame("f2", base + 400), seq: 2, perfTs: 400 });
+    ring.push({
+      ...makeFrame("f1", base + 550),
+      captureStartedAt: base + 100,
+      seq: 1,
+      perfTs: 100
+    });
+
+    const normalized = ring.toNormalized({ clockOriginMs: base });
+    expect(normalized.frames.map((f) => f.id)).toEqual(["f1", "f2"]);
+    expect(normalized.frames[0].ts).toBe(base + 100);
+    expect(normalized.frames[1].ts).toBe(base + 400);
+
+    // Unsorted array passed directly to findActiveCanvasFrame still returns the right frame
+    const unsorted = [makeFrame("late", 15_000), makeFrame("early", 10_000), makeFrame("mid", 12_000)];
+    expect(findActiveCanvasFrame(unsorted, 12_500)?.frame.id).toBe("mid");
+  });
 });

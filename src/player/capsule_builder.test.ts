@@ -252,4 +252,93 @@ describe("buildReplayCapsuleHtml (offline 4-track HTML capsule)", () => {
     expect(() => new Function(viewerScripts[0][1])).not.toThrow();
     expect(() => new Function(viewerScripts[1][1])).not.toThrow();
   });
+
+  it("normalizes out-of-order/drifted canvasFrames and backward rrwebEvents while redacting actions", async () => {
+    const { buildCapsulePayload } = await import("./capsule_builder");
+
+    const base = 1764734390000;
+    const unorderedCanvasFrames = [
+      {
+        id: "kf-2",
+        seq: 2,
+        ts: base + 4000,
+        perfTs: 4000,
+        rect: { x: 10, y: 60, width: 800, height: 480, dpr: 2, viewportW: 1440, viewportH: 900 },
+        dataUrl: "data:image/jpeg;base64,/9j/frame2",
+        bytes: 12000,
+        reason: "interaction"
+      },
+      {
+        id: "kf-1",
+        seq: 1,
+        captureStartedAt: base + 1000,
+        ts: base + 1450, // +450ms capture-complete offset
+        perfTs: 1000,
+        rect: { x: 10, y: 60, width: 800, height: 480, dpr: 2, viewportW: 1440, viewportH: 900 },
+        dataUrl: "data:image/jpeg;base64,/9j/frame1",
+        bytes: 12000,
+        reason: "interaction"
+      }
+    ];
+
+    const backwardEvents = [
+      { type: 4, timestamp: base, data: { width: 1280, height: 800 } },
+      { type: 2, timestamp: base + 500, data: {} },
+      { type: 3, timestamp: base + 300, data: { source: 0 } }, // backward timestamp
+      { type: 3, timestamp: base + 5000, data: { source: 2 } }
+    ];
+
+    const snapWithActions = {
+      ...baseSnapshot,
+      actions: [
+        {
+          id: "act-1",
+          seq: 1,
+          kind: "input" as const,
+          ts: 1200,
+          wallTs: base + 1200,
+          value: `Bearer ${SECRET_JWT}`,
+          url: `https://app.example.com/login?token=raw_tok&wallet=${USER_WALLET}`
+        }
+      ]
+    };
+
+    const built = await buildCapsulePayload(snapWithActions, backwardEvents, {
+      maskWalletAddress: true,
+      canvasFrames: unorderedCanvasFrames
+    });
+
+    const parsed = JSON.parse(built.jsonStr) as {
+      canvasFrames: Array<{ id: string; ts: number; timelineCorrection?: { reason: string } }>;
+      rrwebEvents: Array<{ timestamp: number }>;
+      actions: Array<{ value?: string; url?: string }>;
+      timelineDiagnostics?: {
+        canvas: { correctedCount: number; reorderedCount: number };
+        rrweb: { correctedCount: number };
+      };
+    };
+
+    // Keyframes must be strictly ordered kf-1 -> kf-2 with captureStartedAt restored
+    expect(parsed.canvasFrames.map((f) => f.id)).toEqual(["kf-1", "kf-2"]);
+    expect(parsed.canvasFrames[0].ts).toBe(base + 1000);
+    expect(parsed.canvasFrames[0].timelineCorrection).toBeDefined();
+    expect(parsed.canvasFrames[1].ts).toBe(base + 4000);
+
+    // rrweb timestamps must be monotonically non-decreasing
+    for (let i = 1; i < parsed.rrwebEvents.length; i++) {
+      expect(parsed.rrwebEvents[i].timestamp).toBeGreaterThanOrEqual(
+        parsed.rrwebEvents[i - 1].timestamp
+      );
+    }
+
+    // Diagnostics recorded
+    expect(parsed.timelineDiagnostics?.canvas.correctedCount).toBeGreaterThanOrEqual(1);
+    expect(parsed.timelineDiagnostics?.canvas.reorderedCount).toBeGreaterThanOrEqual(1);
+    expect(parsed.timelineDiagnostics?.rrweb.correctedCount).toBe(1);
+
+    // Actions redacted
+    expect(built.jsonStr).not.toContain(SECRET_JWT);
+    expect(built.jsonStr).not.toContain(USER_WALLET);
+    expect(parsed.actions).toHaveLength(1);
+  });
 });

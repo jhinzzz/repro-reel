@@ -1,4 +1,8 @@
 import {
+  installActionCapture,
+  type ActionCaptureController
+} from "../capture/action_capture";
+import {
   CAPTURE_BOUNDARY_DISCLAIMER,
   formatJiraMarkdown,
   isAbnormalHttp
@@ -6,6 +10,7 @@ import {
 import { CanvasFrameRing } from "../capture/canvas_overlay";
 import {
   buildRedactedCurl,
+  redactActionRecord,
   redactConsoleRecord,
   redactEvidenceSnapshot,
   redactHttpRecord,
@@ -14,10 +19,12 @@ import {
   redactWsFrame
 } from "../redact/whitelist";
 import { RingBuffer } from "../shared/ring_buffer";
+import { MonotonicClock } from "../shared/timeline";
 import { PriorityWsBuffer } from "../shared/ws_buffer";
 import {
   BUFFER_LIMITS,
   EXTENSION_VERSION,
+  type ActionRecord,
   type AgentEvidencePayload,
   type CaptureEventEnvelope,
   type CaptureMode,
@@ -224,15 +231,18 @@ export interface CaptureStore {
   readonly mode: CaptureMode;
   readonly startedAt: number;
   readonly clockOriginMs: number;
+  readonly clock: MonotonicClock;
   readonly httpBuffer: RingBuffer<HttpRecord>;
   readonly wsBuffer: PriorityWsBuffer;
   readonly consoleBuffer: RingBuffer<ConsoleRecord>;
   readonly stepsBuffer: RingBuffer<StepRecord>;
+  readonly actionsBuffer: RingBuffer<ActionRecord>;
   readonly canvasRing: CanvasFrameRing;
   isDisabled(): boolean;
   pushHttp(raw: HttpRecord): HttpRecord;
   pushWs(raw: WsFrameRecord): WsFrameRecord;
   pushConsole(raw: ConsoleRecord): ConsoleRecord;
+  pushAction(raw: ActionRecord): ActionRecord;
   clear(): void;
   api: ReproReelApi;
 }
@@ -244,6 +254,8 @@ export interface CreateCaptureStoreParams {
   onDisable?: () => void;
   onEnable?: () => void;
   onStep?: (step: StepRecord) => void;
+  onAction?: (action: ActionRecord) => void;
+  onBeforeSnapshot?: () => void;
   onSetCanvasOverlayMode?: (enabled: boolean, opts?: CanvasOverlayModeOptions) => void;
   onCaptureCanvasFrame?: (reason?: string) => Promise<CanvasFrameRecord | null>;
   getCanvasOverlayStatusExtra?: () => Partial<
@@ -275,9 +287,9 @@ const DEFAULT_RRWEB_STATUS: RrwebStatus = {
  * Every record is strictly redacted at ingest before entering any buffer.
  */
 export function createCaptureStore(params: CreateCaptureStoreParams): CaptureStore {
-  const startedAt = Date.now();
-  const perfNow = typeof performance !== "undefined" ? performance.now() : 0;
-  const clockOriginMs = startedAt - Math.round(perfNow);
+  const clock = new MonotonicClock();
+  const startedAt = clock.getOriginWallMs();
+  const clockOriginMs = clock.getClockOriginMs();
 
   const httpBuffer = new RingBuffer<HttpRecord>(BUFFER_LIMITS.HTTP);
   const wsBuffer = new PriorityWsBuffer({
@@ -287,6 +299,7 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
   });
   const consoleBuffer = new RingBuffer<ConsoleRecord>(BUFFER_LIMITS.CONSOLE);
   const stepsBuffer = new RingBuffer<StepRecord>(BUFFER_LIMITS.STEPS);
+  const actionsBuffer = new RingBuffer<ActionRecord>(BUFFER_LIMITS.ACTIONS);
   const canvasRing = new CanvasFrameRing();
 
   let stepIndex = 0;
@@ -319,6 +332,14 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
     return safe;
   };
 
+  const pushAction = (raw: ActionRecord): ActionRecord => {
+    const safe = redactActionRecord(raw, INGEST_REDACT_OPTS);
+    if (!disabled) {
+      actionsBuffer.push(safe);
+    }
+    return safe;
+  };
+
   const getRrweb = (): RrwebStatus => params.getRrwebStatus?.() ?? DEFAULT_RRWEB_STATUS;
 
   const getCanvasOverlayStatus = (): CanvasOverlayModeStatus => {
@@ -344,20 +365,21 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
     status: StepStatus = "info",
     detail?: string
   ): StepRecord => {
+    params.onBeforeSnapshot?.();
     const validStatus: StepStatus =
       status === "pass" || status === "fail" || status === "warn" || status === "info"
         ? status
         : "info";
     stepIndex += 1;
-    const nowPerf = typeof performance !== "undefined" ? performance.now() : 0;
-    const wallTs = Date.now();
+    const sample = clock.now();
     const safeStep: StepRecord = {
       id: nextId("step"),
       index: stepIndex,
       title: redactString(String(title || `Step ${stepIndex}`), INGEST_REDACT_OPTS).slice(0, 200),
       status: validStatus,
-      ts: nowPerf,
-      wallTs,
+      ts: sample.perfTs,
+      wallTs: sample.wallTs,
+      seq: sample.seq,
       ...(detail !== undefined && detail !== ""
         ? { detail: redactString(String(detail), INGEST_REDACT_OPTS).slice(0, 1000) }
         : {})
@@ -384,6 +406,7 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
     const record: CanvasFrameRecord = {
       ...frame,
       id: frame.id || nextId("kf"),
+      seq: typeof frame.seq === "number" && Number.isFinite(frame.seq) ? frame.seq : clock.nextSeq(),
       bytes: typeof frame.bytes === "number" ? frame.bytes : Math.round((frame.dataUrl?.length || 0) * 0.75)
     };
     if (!disabled) {
@@ -398,17 +421,27 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
     }
     const frame = await params.onCaptureCanvasFrame(reason);
     if (frame && !disabled) {
-      canvasRing.push(frame);
+      const withSeq: CanvasFrameRecord =
+        typeof frame.seq === "number" && Number.isFinite(frame.seq)
+          ? frame
+          : { ...frame, seq: clock.nextSeq() };
+      canvasRing.push(withSeq);
+      return withSeq;
     }
     return frame;
   };
 
   const buildBaseSnapshot = (ticketId: string): EvidenceSnapshot => {
-    const now = Date.now();
+    params.onBeforeSnapshot?.();
+    const now = clock.now().wallTs;
     const page = params.getPageMeta();
     const rrweb = getRrweb();
     const steps = stepsBuffer.toArray();
-    const canvasFrames = canvasRing.toArray();
+    const actions = actionsBuffer
+      .toArray()
+      .sort((a, b) => a.seq - b.seq || a.wallTs - b.wallTs || a.ts - b.ts);
+    const normalizedCanvas = canvasRing.toNormalized({ clockOriginMs });
+    const canvasFrames = normalizedCanvas.frames;
     return {
       version: EXTENSION_VERSION,
       capturedAt: new Date(now).toISOString(),
@@ -419,13 +452,17 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
       ws: wsBuffer.toArray(),
       console: consoleBuffer.toArray(),
       ...(steps.length > 0 ? { steps } : {}),
+      ...(actions.length > 0 ? { actions } : {}),
       ...(canvasFrames.length > 0 ? { canvasFrames } : {}),
       timeline: {
         clockOriginMs,
         rrwebEnabled: rrweb.recording || rrweb.hasFullSnapshot,
         bucketCount: rrweb.bucketCount,
         eventCount: rrweb.eventCount,
-        durationMs: rrweb.durationMs
+        durationMs: rrweb.durationMs,
+        ...(canvasFrames.length > 0 || normalizedCanvas.report.droppedCount > 0
+          ? { canvasValidation: normalizedCanvas.report }
+          : {})
       },
       captureScopeNote: CAPTURE_BOUNDARY_DISCLAIMER
     };
@@ -450,7 +487,8 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
         console: consoleBuffer.size,
         dom: rrweb.eventCount,
         steps: stepsBuffer.size,
-        canvasFrames: canvasOverlay.frameCount
+        canvasFrames: canvasOverlay.frameCount,
+        ...(actionsBuffer.size > 0 ? { actions: actionsBuffer.size } : {})
       },
       wsStats: {
         business: wsStats.business,
@@ -487,6 +525,8 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
     const rrwebEvents = opts.includeRrweb ? params.exportRrwebEvents?.() : undefined;
     const canvasFrames =
       opts.includeCanvasFrames === false ? undefined : snap.canvasFrames;
+    const actions =
+      opts.includeActions === false ? undefined : snap.actions;
 
     return {
       version: snap.version,
@@ -500,6 +540,7 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
       ws: wsFrames,
       console: consoleRecords,
       ...(snap.steps ? { steps: snap.steps } : {}),
+      ...(actions ? { actions } : {}),
       ...(canvasFrames ? { canvasFrames } : {}),
       timeline: snap.timeline,
       rrwebEvents,
@@ -523,6 +564,7 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
     wsBuffer.clear();
     consoleBuffer.clear();
     stepsBuffer.clear();
+    actionsBuffer.clear();
     canvasRing.clear();
     stepIndex = 0;
     params.onClear?.();
@@ -536,6 +578,7 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
     wsBuffer.clear();
     consoleBuffer.clear();
     stepsBuffer.clear();
+    actionsBuffer.clear();
     canvasRing.clear();
     stepIndex = 0;
     params.onSetCanvasOverlayMode?.(false, { intervalMs: canvasOverlayIntervalMs });
@@ -595,6 +638,9 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
         console: evidence.console.length,
         dom: evidence.rrwebEvents?.length ?? getRrweb().eventCount,
         steps: evidence.steps?.length ?? 0,
+        ...(evidence.actions && evidence.actions.length > 0
+          ? { actions: evidence.actions.length }
+          : {}),
         canvasFrames: evidence.canvasFrames?.length ?? 0
       },
       hint: "配合 Playwright 截图 + dist/agent/pack-evidence.mjs（或 playwright-helper.mjs）生成离线可拖动 replay.html / .repro.gz、水印图与 ZIP"
@@ -625,20 +671,24 @@ export function createCaptureStore(params: CreateCaptureStoreParams): CaptureSto
     mode: params.mode,
     startedAt,
     clockOriginMs,
+    clock,
     httpBuffer,
     wsBuffer,
     consoleBuffer,
     stepsBuffer,
+    actionsBuffer,
     canvasRing,
     isDisabled: () => disabled,
     pushHttp,
     pushWs,
     pushConsole,
+    pushAction,
     clear: () => {
       httpBuffer.clear();
       wsBuffer.clear();
       consoleBuffer.clear();
       stepsBuffer.clear();
+      actionsBuffer.clear();
       canvasRing.clear();
       stepIndex = 0;
     },
@@ -669,6 +719,8 @@ export interface InstallCaptureCoreOptions {
   onClearRrweb?: () => void;
   onDisable?: () => void;
   onEnable?: () => void;
+  onStep?: (step: StepRecord) => void;
+  onAction?: (action: ActionRecord) => void;
   onSetCanvasOverlayMode?: (enabled: boolean, opts?: CanvasOverlayModeOptions) => void;
   onCaptureCanvasFrame?: (reason?: string) => Promise<CanvasFrameRecord | null>;
   getCanvasOverlayStatusExtra?: () => Partial<
@@ -759,6 +811,8 @@ export function installCaptureCore(
     }
   >();
 
+  let actionCaptureController: ActionCaptureController | null = null;
+
   const store = createCaptureStore({
     mode,
     getPageMeta: () => collectBrowserPageMeta(store.startedAt),
@@ -767,7 +821,11 @@ export function installCaptureCore(
     getCanvasOverlayStatusExtra: options.getCanvasOverlayStatusExtra,
     onDisable: options.onDisable,
     onEnable: options.onEnable,
+    onBeforeSnapshot: () => {
+      actionCaptureController?.flushPending();
+    },
     onStep: (step) => {
+      options.onStep?.(step);
       if (mode === "extension") {
         try {
           const envelope: CaptureEventEnvelope<"step", StepRecord> = {
@@ -989,7 +1047,7 @@ export function installCaptureCore(
     }
   }
 
-  const emitToBridge = <K extends "http" | "ws" | "console", P>(
+  const emitToBridge = <K extends "http" | "ws" | "console" | "action", P>(
     track: K,
     safePayload: P,
     ts: number,
@@ -1028,8 +1086,9 @@ export function installCaptureCore(
         input: RequestInfo | URL,
         init?: RequestInit
       ): Promise<Response> {
-        const startedAt = Date.now();
-        const startPerf = performance.now();
+        const startSample = store.clock.now();
+        const startedAt = startSample.wallTs;
+        const startPerf = startSample.perfTs;
         let method = "GET";
         let url = "";
         let reqHeaders: Record<string, string> = {};
@@ -1171,12 +1230,13 @@ export function installCaptureCore(
     ): void {
       try {
         const rawUrl = typeof url === "string" ? url : url.toString();
+        const openSample = store.clock.now();
         xhrMetaMap.set(this, {
           method: String(method || "GET").toUpperCase(),
           url: resolveAbsoluteUrl(rawUrl),
           headers: {},
-          startedAt: Date.now(),
-          startPerf: performance.now()
+          startedAt: openSample.wallTs,
+          startPerf: openSample.perfTs
         });
       } catch {
         // ignore
@@ -1208,15 +1268,19 @@ export function installCaptureCore(
       try {
         const meta = xhrMetaMap.get(this);
         if (meta) {
-          meta.startedAt = Date.now();
-          meta.startPerf = performance.now();
+          const sendSample = store.clock.now();
+          meta.startedAt = sendSample.wallTs;
+          meta.startPerf = sendSample.perfTs;
           if (body !== undefined && body !== null) {
             const info = serializeBody(body, BUFFER_LIMITS.HTTP_BODY_MAX_BYTES);
             meta.body = info.text;
             meta.bodyTruncated = info.truncated;
           }
 
-          const onDone = (isError: boolean) => {
+          let done = false;
+          const onDone = (errorLabel?: string) => {
+            if (done) return;
+            done = true;
             try {
               const durationMs = Math.round(performance.now() - meta.startPerf);
               const resHeaders: Record<string, string> = {};
@@ -1268,7 +1332,7 @@ export function installCaptureCore(
                 durationMs,
                 responseHeaders: resHeaders,
                 responseBody,
-                error: isError ? "XHR Network Error" : undefined,
+                error: errorLabel,
                 truncated: Boolean(meta.bodyTruncated || resTruncated),
                 startedAt: meta.startedAt,
                 ts: meta.startPerf
@@ -1280,9 +1344,10 @@ export function installCaptureCore(
             }
           };
 
-          this.addEventListener("load", () => onDone(false), { once: true });
-          this.addEventListener("error", () => onDone(true), { once: true });
-          this.addEventListener("timeout", () => onDone(true), { once: true });
+          this.addEventListener("load", () => onDone(undefined), { once: true });
+          this.addEventListener("error", () => onDone("XHR Network Error"), { once: true });
+          this.addEventListener("timeout", () => onDone("XHR Timeout"), { once: true });
+          this.addEventListener("abort", () => onDone("XHR Aborted"), { once: true });
         }
       } catch {
         // ignore
@@ -1308,8 +1373,9 @@ export function installCaptureCore(
               kind: WsFrameRecord["kind"],
               extra: Partial<WsFrameRecord> = {}
             ) => {
-              const wallTs = Date.now();
-              const ts = performance.now();
+              const sample = store.clock.now();
+              const wallTs = sample.wallTs;
+              const ts = sample.perfTs;
               const rawFrame: WsFrameRecord = {
                 id: nextId("wsf"),
                 socketId,
@@ -1387,8 +1453,9 @@ export function installCaptureCore(
       try {
         const message = args.map(safeFormatArg).join(" ");
         const errArg = args.find((a) => a instanceof Error) as Error | undefined;
-        const wallTs = Date.now();
-        const ts = performance.now();
+        const sample = store.clock.now();
+        const wallTs = sample.wallTs;
+        const ts = sample.perfTs;
         const rawRec: ConsoleRecord = {
           id: nextId("con"),
           level: "error",
@@ -1408,8 +1475,9 @@ export function installCaptureCore(
     console.warn = function reproConsoleWarn(...args: unknown[]): void {
       try {
         const message = args.map(safeFormatArg).join(" ");
-        const wallTs = Date.now();
-        const ts = performance.now();
+        const sample = store.clock.now();
+        const wallTs = sample.wallTs;
+        const ts = sample.perfTs;
         const rawRec: ConsoleRecord = {
           id: nextId("con"),
           level: "warn",
@@ -1425,32 +1493,47 @@ export function installCaptureCore(
       return origWarn.apply(console, args);
     };
 
-    window.addEventListener("error", (event: ErrorEvent) => {
-      try {
-        const wallTs = Date.now();
-        const ts = performance.now();
-        const rawRec: ConsoleRecord = {
-          id: nextId("err"),
-          level: "window_error",
-          message: truncateText(event.message || "Window Error", 4096).text,
-          stack: event.error instanceof Error ? event.error.stack : undefined,
-          source: event.filename
+    window.addEventListener(
+      "error",
+      (event: ErrorEvent) => {
+        try {
+          const sample = store.clock.now();
+          const wallTs = sample.wallTs;
+          const ts = sample.perfTs;
+          let message = event.message || "";
+          let source = event.filename
             ? `${event.filename}:${event.lineno}:${event.colno}`
-            : undefined,
-          wallTs,
-          ts
-        };
-        const safe = store.pushConsole(rawRec);
-        emitToBridge("console", safe, ts, wallTs);
-      } catch {
-        // ignore
-      }
-    });
+            : undefined;
+          if (!message && event.target && event.target !== window) {
+            const el = event.target as HTMLElement & { src?: string; href?: string };
+            const tag = el.tagName ? el.tagName.toLowerCase() : "resource";
+            const resUrl = el.src || el.href || "";
+            message = `Resource load error <${tag}>${resUrl ? `: ${resUrl}` : ""}`;
+            if (resUrl && !source) source = resUrl;
+          }
+          const rawRec: ConsoleRecord = {
+            id: nextId("err"),
+            level: "window_error",
+            message: truncateText(message || "Window Error", 4096).text,
+            stack: event.error instanceof Error ? event.error.stack : undefined,
+            source,
+            wallTs,
+            ts
+          };
+          const safe = store.pushConsole(rawRec);
+          emitToBridge("console", safe, ts, wallTs);
+        } catch {
+          // ignore
+        }
+      },
+      { capture: true }
+    );
 
     window.addEventListener("unhandledrejection", (event: PromiseRejectionEvent) => {
       try {
-        const wallTs = Date.now();
-        const ts = performance.now();
+        const sample = store.clock.now();
+        const wallTs = sample.wallTs;
+        const ts = sample.perfTs;
         const reason = event.reason;
         const rawRec: ConsoleRecord = {
           id: nextId("rej"),
@@ -1481,8 +1564,9 @@ export function installCaptureCore(
     const recordCsp = (input: CspViolationInput): void => {
       if (store.isDisabled()) return;
       try {
-        const wallTs = Date.now();
-        const ts = performance.now();
+        const sample = store.clock.now();
+        const wallTs = sample.wallTs;
+        const ts = sample.perfTs;
         const { record, dedupKey } = formatCspViolationRecord(input, wallTs, ts);
 
         const lastTs = recentCsp.get(dedupKey);
@@ -1549,6 +1633,21 @@ export function installCaptureCore(
     }
   } catch {
     // Ignore CSP hook failure
+  }
+
+  // 6. Capture key user operations (capture-phase, Shadow DOM, same-origin iframes, SPA routes)
+  try {
+    actionCaptureController = installActionCapture(window, {
+      clock: store.clock,
+      isDisabled: () => store.isDisabled(),
+      onAction: (action) => {
+        const safe = store.pushAction(action);
+        emitToBridge("action", safe, safe.ts, safe.wallTs);
+        options.onAction?.(safe);
+      }
+    });
+  } catch {
+    // Ignore action capture failure
   }
 
   return store;

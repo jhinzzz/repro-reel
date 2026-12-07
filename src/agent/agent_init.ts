@@ -157,6 +157,10 @@ function activateInitScript(): void {
   rrwebRecorder.start();
 
   let canvasTimer: ReturnType<typeof setInterval> | null = null;
+  let canvasDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let canvasEnabled = false;
+  let canvasCapturing = false;
+  let pendingCanvasReason: string | null = null;
   let lastCaptureMethod: CanvasCaptureMethod = "canvas";
   let lastCanvasHint: string | undefined;
 
@@ -165,17 +169,48 @@ function activateInitScript(): void {
       clearInterval(canvasTimer);
       canvasTimer = null;
     }
+    if (canvasDelayTimer) {
+      clearTimeout(canvasDelayTimer);
+      canvasDelayTimer = null;
+    }
+    pendingCanvasReason = null;
+  };
+
+  let storeRef: ReturnType<typeof installCaptureCore> = null;
+
+  const scheduleDelayedCanvasCapture = (reason: string, delayMs = 250): void => {
+    if (!canvasEnabled || storeRef?.isDisabled()) return;
+    if (canvasDelayTimer) clearTimeout(canvasDelayTimer);
+    canvasDelayTimer = setTimeout(() => {
+      canvasDelayTimer = null;
+      void storeRef?.api.captureCanvasFrame(reason);
+    }, delayMs);
   };
 
   const captureCanvasOnce = async (reason = "manual") => {
-    const res = captureCanvasOverlayFrame(document, window, {
-      reason,
-      maxWidth: BUFFER_LIMITS.CANVAS_COMPOSITE_MAX_WIDTH,
-      quality: BUFFER_LIMITS.CANVAS_JPEG_QUALITY
-    });
-    lastCaptureMethod = res.captureMethod;
-    lastCanvasHint = res.hint;
-    return res.frame;
+    if (canvasCapturing) {
+      pendingCanvasReason = reason;
+      return null;
+    }
+    canvasCapturing = true;
+    try {
+      const res = captureCanvasOverlayFrame(document, window, {
+        reason,
+        maxWidth: BUFFER_LIMITS.CANVAS_COMPOSITE_MAX_WIDTH,
+        quality: BUFFER_LIMITS.CANVAS_JPEG_QUALITY,
+        clock: storeRef?.clock
+      });
+      lastCaptureMethod = res.captureMethod;
+      lastCanvasHint = res.hint;
+      return res.frame;
+    } finally {
+      canvasCapturing = false;
+      if (pendingCanvasReason && canvasEnabled && !storeRef?.isDisabled()) {
+        const nextReason = pendingCanvasReason;
+        pendingCanvasReason = null;
+        scheduleDelayedCanvasCapture(nextReason, 120);
+      }
+    }
   };
 
   const store = installCaptureCore("init-script", {
@@ -183,6 +218,7 @@ function activateInitScript(): void {
     exportRrwebEvents: () => rrwebRecorder.exportEvents(),
     onClearRrweb: () => rrwebRecorder.clear(),
     onDisable: () => {
+      canvasEnabled = false;
       stopCanvasTimer();
       rrwebRecorder.stop();
       rrwebRecorder.clear();
@@ -192,9 +228,20 @@ function activateInitScript(): void {
       writeDisabledFlag(false);
       rrwebRecorder.start();
     },
+    onStep: () => {
+      if (canvasEnabled) {
+        scheduleDelayedCanvasCapture("step", 200);
+      }
+    },
+    onAction: () => {
+      if (canvasEnabled) {
+        scheduleDelayedCanvasCapture("interaction", 250);
+      }
+    },
     onSetCanvasOverlayMode: (enabled, opts) => {
+      canvasEnabled = Boolean(enabled);
       stopCanvasTimer();
-      if (!enabled) return;
+      if (!canvasEnabled) return;
       const intervalMs = opts?.intervalMs ?? BUFFER_LIMITS.CANVAS_DEFAULT_INTERVAL_MS;
       void store?.api.captureCanvasFrame("enable");
       canvasTimer = setInterval(() => {
@@ -226,6 +273,7 @@ function activateInitScript(): void {
       return res.html;
     }
   });
+  storeRef = store;
 }
 
 export function initAgentCapture(): void {

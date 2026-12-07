@@ -4,10 +4,12 @@ import {
 } from "../capture/canvas_overlay";
 import { createRrwebRecorder, type RrwebRecorderController } from "../capture/rrweb_ring";
 import { RingBuffer } from "../shared/ring_buffer";
+import { MonotonicClock } from "../shared/timeline";
 import { PriorityWsBuffer } from "../shared/ws_buffer";
 import {
   BUFFER_LIMITS,
   EXTENSION_VERSION,
+  type ActionRecord,
   type BridgeCounts,
   type CaptureEventEnvelope,
   type ConsoleRecord,
@@ -64,6 +66,8 @@ function resolveChannel(): string {
 }
 
 const channel = resolveChannel();
+const bridgeClock = new MonotonicClock();
+const clockOriginMs = bridgeClock.getClockOriginMs();
 
 const httpBuffer = new RingBuffer<HttpRecord>(BUFFER_LIMITS.HTTP);
 const wsBuffer = new PriorityWsBuffer({
@@ -73,6 +77,7 @@ const wsBuffer = new PriorityWsBuffer({
 });
 const consoleBuffer = new RingBuffer<ConsoleRecord>(BUFFER_LIMITS.CONSOLE);
 const stepsBuffer = new RingBuffer<StepRecord>(BUFFER_LIMITS.STEPS);
+const actionsBuffer = new RingBuffer<ActionRecord>(BUFFER_LIMITS.ACTIONS);
 const canvasRing = new CanvasFrameRing();
 
 let rrwebRecorder: RrwebRecorderController = createRrwebRecorder();
@@ -83,29 +88,38 @@ let canvasOverlayIntervalMs: number = BUFFER_LIMITS.CANVAS_DEFAULT_INTERVAL_MS;
 let canvasTimer: ReturnType<typeof setInterval> | null = null;
 let canvasDelayTimer: ReturnType<typeof setTimeout> | null = null;
 let canvasCapturing = false;
+let pendingCanvasReason: string | null = null;
 let lastCanvasCaptureAt = 0;
-let lastActivityAt = Date.now();
+let lastActivityAt = bridgeClock.getOriginWallMs();
 let canvasSeq = 0;
 
 function markActivity(): void {
-  lastActivityAt = Date.now();
+  lastActivityAt = bridgeClock.now().wallTs;
 }
 
 async function captureCanvasFrameNow(reason: string): Promise<CanvasFrameRecord | null> {
   if (typeof document === "undefined" || document.visibilityState !== "visible") {
     return null;
   }
-  const now = Date.now();
-  if (reason !== "manual" && reason !== "step" && now - lastCanvasCaptureAt < 400) {
+  // Lock capture-start timestamp BEFORE async IPC & screenshot crop
+  const startSample = bridgeClock.now();
+  const isPriority = reason === "manual" || reason === "step";
+  if (!isPriority && startSample.wallTs - lastCanvasCaptureAt < 400) {
+    pendingCanvasReason = reason;
+    scheduleDelayedCanvasCapture(reason, 400 - (startSample.wallTs - lastCanvasCaptureAt) + 20);
     return null;
   }
-  if (canvasCapturing) return null;
+  if (canvasCapturing) {
+    // Coalesce trailing capture instead of silently dropping rapid interactions
+    pendingCanvasReason = isPriority ? reason : (pendingCanvasReason || reason);
+    return null;
+  }
 
   const detected = detectChartContainerRect(document, window);
   if (!detected) return null;
 
   canvasCapturing = true;
-  lastCanvasCaptureAt = now;
+  lastCanvasCaptureAt = startSample.wallTs;
   try {
     const res = (await chrome.runtime.sendMessage({
       type: "REPRO_BG_CAPTURE_CANVAS_FRAME",
@@ -120,9 +134,11 @@ async function captureCanvasFrameNow(reason: string): Promise<CanvasFrameRecord 
     if (res?.ok && res.dataUrl) {
       canvasSeq += 1;
       const frame: CanvasFrameRecord = {
-        id: `kf-${now.toString(36)}-${canvasSeq}`,
-        ts: now,
-        perfTs: performance.now(),
+        id: `cf-${startSample.wallTs.toString(36)}-${canvasSeq}`,
+        ts: startSample.wallTs,
+        captureStartedAt: startSample.wallTs,
+        perfTs: startSample.perfTs,
+        seq: startSample.seq,
         rect: detected.rect,
         dataUrl: res.dataUrl,
         bytes: typeof res.bytes === "number" ? res.bytes : Math.round(res.dataUrl.length * 0.75),
@@ -136,6 +152,11 @@ async function captureCanvasFrameNow(reason: string): Promise<CanvasFrameRecord 
     return null;
   } finally {
     canvasCapturing = false;
+    if (pendingCanvasReason && canvasOverlayEnabled) {
+      const nextReason = pendingCanvasReason;
+      pendingCanvasReason = null;
+      scheduleDelayedCanvasCapture(nextReason, 120);
+    }
   }
 }
 
@@ -161,13 +182,14 @@ function setCanvasOverlayEnabled(enabled: boolean, intervalMs?: number): void {
     clearTimeout(canvasDelayTimer);
     canvasDelayTimer = null;
   }
+  pendingCanvasReason = null;
   if (canvasOverlayEnabled) {
     markActivity();
     void captureCanvasFrameNow("enable");
     canvasTimer = setInterval(() => {
       if (!canvasOverlayEnabled || document.visibilityState !== "visible") return;
       // Only capture periodically when page is active (within 30s of activity or <2 frames)
-      if (canvasRing.size < 2 || Date.now() - lastActivityAt <= 30_000) {
+      if (canvasRing.size < 2 || bridgeClock.now().wallTs - lastActivityAt <= 30_000) {
         void captureCanvasFrameNow("interval");
       }
     }, canvasOverlayIntervalMs);
@@ -186,47 +208,51 @@ function getCanvasOverlayStatus() {
   };
 }
 
-// Track user interactions for smart K-line frame capture (+250ms after click)
+// Track user interactions for smart K-line frame capture (+250ms after interaction)
 try {
-  window.addEventListener(
-    "click",
-    () => {
-      markActivity();
-      if (canvasOverlayEnabled) {
-        scheduleDelayedCanvasCapture("interaction", 250);
-      }
-    },
-    { capture: true, passive: true }
-  );
+  const onInteraction = () => {
+    markActivity();
+    if (canvasOverlayEnabled) {
+      scheduleDelayedCanvasCapture("interaction", 250);
+    }
+  };
+  window.addEventListener("click", onInteraction, { capture: true, passive: true });
+  window.addEventListener("pointerdown", markActivity, { capture: true, passive: true });
   window.addEventListener("keydown", markActivity, { capture: true, passive: true });
   window.addEventListener("wheel", markActivity, { capture: true, passive: true });
 } catch {
   // ignore
 }
 
-// Start recording by default on allowlisted sites unless user turned Kill Switch off
+// Start recording immediately so early bootstrap interactions are never missed,
+// then reconcile with persisted user settings asynchronously.
+rrwebRecorder.start();
+
 void (async () => {
   try {
     const data = await chrome.storage.local.get(CONFIG_STORAGE_KEY);
     const cfg = data[CONFIG_STORAGE_KEY] as Partial<ExtensionConfig> | undefined;
-    if (Array.isArray(cfg?.customBlockSelectors) && cfg.customBlockSelectors.length > 0) {
+    if (cfg?.rrwebEnabled === false) {
+      rrwebRecorder.stop();
+      rrwebRecorder.clear();
+    } else if (Array.isArray(cfg?.customBlockSelectors) && cfg.customBlockSelectors.length > 0) {
+      rrwebRecorder.stop();
       rrwebRecorder = createRrwebRecorder({
         extraBlockSelectors: cfg.customBlockSelectors
       });
-    }
-    if (cfg?.rrwebEnabled !== false) {
       rrwebRecorder.start();
     }
     if (cfg?.canvasOverlayEnabled === true) {
       setCanvasOverlayEnabled(true, cfg.canvasOverlayIntervalMs);
     }
   } catch {
-    rrwebRecorder.start();
+    if (!rrwebRecorder.isRecording()) {
+      rrwebRecorder.start();
+    }
   }
 })();
 
 let hookInstalledAt: number | undefined;
-const clockOriginMs = Date.now() - Math.round(performance.now());
 
 window.addEventListener("message", (event: MessageEvent) => {
   if (event.source !== window) return;
@@ -243,14 +269,14 @@ window.addEventListener("message", (event: MessageEvent) => {
           reason?: string;
           opts?: ReproReelTriggerOptions | ReproReelReplayOptions;
         };
-        envelope?: CaptureEventEnvelope<"http" | "ws" | "console" | "step", unknown>;
+        envelope?: CaptureEventEnvelope<"http" | "ws" | "console" | "step" | "action", unknown>;
       }
     | undefined;
 
   if (!data || data.__repro !== channel || data.fromBridge) return;
 
   if (data.meta?.type === "HOOK_READY") {
-    hookInstalledAt = data.meta.wallTs ?? Date.now();
+    hookInstalledAt = data.meta.wallTs ?? bridgeClock.now().wallTs;
     return;
   }
 
@@ -259,6 +285,7 @@ window.addEventListener("message", (event: MessageEvent) => {
     wsBuffer.clear();
     consoleBuffer.clear();
     stepsBuffer.clear();
+    actionsBuffer.clear();
     canvasRing.clear();
     rrwebRecorder.clear();
     return;
@@ -423,6 +450,12 @@ window.addEventListener("message", (event: MessageEvent) => {
     if (canvasOverlayEnabled) {
       scheduleDelayedCanvasCapture("step", 250);
     }
+  } else if (env.track === "action") {
+    actionsBuffer.push(env.payload as ActionRecord);
+    markActivity();
+    if (canvasOverlayEnabled) {
+      scheduleDelayedCanvasCapture("interaction", 250);
+    }
   }
 });
 
@@ -458,6 +491,7 @@ chrome.runtime.onMessage.addListener(
         ws: wsBuffer.size,
         console: consoleBuffer.size,
         steps: stepsBuffer.size,
+        ...(actionsBuffer.size > 0 ? { actions: actionsBuffer.size } : {}),
         hookInstalledAt,
         rrweb: rrwebRecorder.getStatus(),
         canvasOverlay: getCanvasOverlayStatus()
@@ -483,11 +517,15 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (msg.type === "REPRO_GET_EVIDENCE") {
-      const now = Date.now();
+      const now = bridgeClock.now().wallTs;
       const rrwebStatus = rrwebRecorder.getStatus();
       const rrwebEvents = msg.includeRrweb ? rrwebRecorder.exportEvents() : undefined;
       const steps = stepsBuffer.toArray();
-      const canvasFrames = canvasRing.toArray();
+      const actions = actionsBuffer
+        .toArray()
+        .sort((a, b) => a.seq - b.seq || a.wallTs - b.wallTs || a.ts - b.ts);
+      const normalizedCanvas = canvasRing.toNormalized({ clockOriginMs });
+      const canvasFrames = normalizedCanvas.frames;
       const snapshot: EvidenceSnapshot = {
         version: EXTENSION_VERSION,
         capturedAt: new Date(now).toISOString(),
@@ -498,13 +536,17 @@ chrome.runtime.onMessage.addListener(
         ws: wsBuffer.toArray(),
         console: consoleBuffer.toArray(),
         ...(steps.length > 0 ? { steps } : {}),
+        ...(actions.length > 0 ? { actions } : {}),
         ...(canvasFrames.length > 0 ? { canvasFrames } : {}),
         timeline: {
           clockOriginMs,
           rrwebEnabled: rrwebStatus.recording || rrwebStatus.hasFullSnapshot,
           bucketCount: rrwebStatus.bucketCount,
           eventCount: rrwebStatus.eventCount,
-          durationMs: rrwebStatus.durationMs
+          durationMs: rrwebStatus.durationMs,
+          ...(normalizedCanvas.report.totalInput > 0
+            ? { canvasValidation: normalizedCanvas.report }
+            : {})
         },
         rrwebEvents,
         captureScopeNote: CAPTURE_SCOPE_NOTE
@@ -518,6 +560,7 @@ chrome.runtime.onMessage.addListener(
       wsBuffer.clear();
       consoleBuffer.clear();
       stepsBuffer.clear();
+      actionsBuffer.clear();
       canvasRing.clear();
       rrwebRecorder.clear();
       // Keep main_hook in-page buffer synchronized

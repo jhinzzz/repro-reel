@@ -15,6 +15,7 @@ export const BUFFER_LIMITS = {
   WS_MARKET_THROTTLE_MS: 1000,
   CONSOLE: 40,
   STEPS: 200,
+  ACTIONS: 200,
   CANVAS_MAX_FRAMES: 20,
   CANVAS_MAX_TOTAL_BYTES: 460 * 1024, // ~460 KB budget
   CANVAS_WINDOW_MS: 32_000,
@@ -28,7 +29,7 @@ export const BUFFER_LIMITS = {
   RRWEB_CHECKOUT_MS: 10_000
 } as const;
 
-export type EventTrack = "http" | "ws" | "console" | "dom" | "step";
+export type EventTrack = "http" | "ws" | "console" | "dom" | "step" | "action";
 
 export interface CaptureEventEnvelope<K extends EventTrack, P> {
   /** Monotonic timestamp in ms (performance.now()) for timeline sync */
@@ -106,7 +107,89 @@ export interface StepRecord {
   ts: number;
   /** Wall-clock timestamp (Date.now()) aligned with rrweb event.timestamp */
   wallTs: number;
+  /** Monotonic per-session sequence number for deterministic tie-breaking */
+  seq?: number;
   detail?: string;
+}
+
+export type ActionKind =
+  | "click"
+  | "dblclick"
+  | "pointerdown"
+  | "keydown"
+  | "input"
+  | "change"
+  | "submit"
+  | "route_change"
+  | "touchstart";
+
+export interface ActionTargetMeta {
+  tag: string;
+  id?: string;
+  role?: string;
+  testId?: string;
+  name?: string;
+  type?: string;
+  label?: string;
+  selector?: string;
+  inShadowDom?: boolean;
+  inIframe?: boolean;
+}
+
+export interface ActionRecord {
+  id: string;
+  kind: ActionKind;
+  /** Monotonic timestamp (performance.now()) */
+  ts: number;
+  /** Monotonically non-decreasing wall-clock timestamp aligned with rrweb timeline */
+  wallTs: number;
+  /** Strictly increasing per-session sequence number */
+  seq: number;
+  target?: ActionTargetMeta;
+  /** Key / shortcut (for keydown) */
+  key?: string;
+  /** Redacted or masked value summary (for input/change) */
+  value?: string;
+  /** Redacted URL (for route_change) */
+  url?: string;
+  /** Optional click/pointer viewport coordinates */
+  x?: number;
+  y?: number;
+  /** Optional extra redacted detail */
+  detail?: string;
+}
+
+export interface TimelineCorrection {
+  originalTs: number;
+  reason: string;
+}
+
+export type TimelineAnomalyKind =
+  | "invalid_timestamp"
+  | "clock_skew"
+  | "out_of_order"
+  | "backward_jump"
+  | "duplicate_timestamp"
+  | "out_of_bounds"
+  | "invalid_frame";
+
+export interface TimelineAnomaly {
+  kind: TimelineAnomalyKind;
+  index: number;
+  frameId?: string;
+  originalTs?: number;
+  correctedTs?: number;
+  detail: string;
+}
+
+export interface TimelineValidationReport {
+  valid: boolean;
+  totalInput: number;
+  totalOutput: number;
+  droppedCount: number;
+  correctedCount: number;
+  reorderedCount: number;
+  anomalies: TimelineAnomaly[];
 }
 
 export interface CanvasRect {
@@ -121,10 +204,16 @@ export interface CanvasRect {
 
 export interface CanvasFrameRecord {
   id: string;
-  /** Wall-clock timestamp (Date.now()) aligned with rrweb event.timestamp */
+  /** Wall-clock timestamp (Date.now()) aligned with rrweb event.timestamp (locked at capture start) */
   ts: number;
-  /** Monotonic timestamp (performance.now()) */
+  /** Monotonic timestamp (performance.now()) locked at capture start */
   perfTs?: number;
+  /** Strictly increasing per-session sequence number */
+  seq?: number;
+  /** Wall-clock timestamp when frame capture was initiated (before async IPC/encode) */
+  captureStartedAt?: number;
+  /** Traceable metadata if the timeline validator auto-corrected this frame */
+  timelineCorrection?: TimelineCorrection;
   /** Canvas / chart bounding rect in viewport CSS pixels */
   rect: CanvasRect;
   /** Cropped lightweight JPEG/WebP Data URL */
@@ -194,6 +283,8 @@ export interface EvidenceSnapshot {
   console: ConsoleRecord[];
   /** Test step bookmarks from markStep() */
   steps?: StepRecord[];
+  /** Captured key user interactions (click/pointerdown/keydown/input/change/submit/route_change) */
+  actions?: ActionRecord[];
   /** Low-frequency cropped Canvas / Chart overlay frames */
   canvasFrames?: CanvasFrameRecord[];
   /** Timeline & rrweb 3-bucket metadata */
@@ -203,6 +294,8 @@ export interface EvidenceSnapshot {
     bucketCount?: number;
     eventCount?: number;
     durationMs?: number;
+    canvasValidation?: TimelineValidationReport;
+    rrwebValidation?: TimelineValidationReport;
   };
   /** Optional rrweb events when exported together for offline replay */
   rrwebEvents?: RrwebEventLike[];
@@ -248,6 +341,7 @@ export interface BridgeCounts {
   ws: number;
   console: number;
   steps?: number;
+  actions?: number;
   hookInstalledAt?: number;
   rrweb?: RrwebStatus;
   canvasOverlay?: CanvasOverlayModeStatus;
@@ -270,6 +364,7 @@ export interface ReproReelStatus {
     dom: number;
     steps: number;
     canvasFrames: number;
+    actions?: number;
   };
   wsStats?: {
     business: number;
@@ -288,6 +383,7 @@ export interface ReproReelEvidenceOptions {
   wsLimit?: number;
   includeRrweb?: boolean;
   includeCanvasFrames?: boolean;
+  includeActions?: boolean;
 }
 
 export interface ReproReelReportOptions {
@@ -337,6 +433,7 @@ export interface ReproReelTriggerResult {
     console: number;
     dom?: number;
     steps?: number;
+    actions?: number;
     canvasFrames?: number;
   };
   hint?: string;
